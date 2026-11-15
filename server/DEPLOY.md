@@ -51,3 +51,6 @@ npx tsx scripts/probe-realtime.ts 회기
 - 단축어: `docs/ios-shortcuts.md` 의 `SERVER` 에 `https://<도메인>`
 - Overland: Receiver Endpoint 에 `https://<도메인>/location`, Access Token 에 `API_TOKEN`
 - 안경: `wss://<도메인>/glass`, 헤더 `Authorization: Bearer <GLASS_TOKEN>` (또는 `?token=`)
+
+## App Sleeping 은 끈다
+안경 WebSocket·단축어는 서버가 깨어 있어야 바로 붙는다. 잠들면 깨는 데 10~20초 걸려 연결이 늦고 단축어가 "네트워크 연결 유실"로 끝날 수 있다 (2026-11-15 확인). 서비스 설정의 Sleep 은 끈 채로 두고, 바꾼 뒤엔 redeploy 가 아니라 새 배포로 적용한다 (redeploy 는 예전 설정으로 다시 뜸).
