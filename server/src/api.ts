@@ -26,6 +26,7 @@ import { safeEqual, tokenFrom } from "./auth.js";
 import type { Pairing } from "./pairing.js";
 import { busUsage, type ArrivalProvider } from "./realtime.js";
 import { withCardLive } from "./cardlive.js";
+import { cleanCard } from "./wire.js";
 import { SttError, cleanSpoken, matchSaved, type Transcriber } from "./voice.js";
 
 const MAX_BODY = 5 * 1024 * 1024; // Overland 배치(최대 1000점) 여유
@@ -639,7 +640,7 @@ export function createApi(deps: ApiDeps) {
             return `${t.name} 안내 시작`;
           });
           // 예전 단축어(목록에서 선택이 남아 있는 것)도 깨지지 않게 한 줄. routes = 안경에 띄운 것과 같은 카드(경로선 포함, 실시간 없음)
-          const routes = await routeCardsFor(plan, kakaoKey, { log });
+          const routes = (await routeCardsFor(plan, kakaoKey, { log })).map(cleanCard);
           reply({ choosing: true, to: t.name, options: ["① 안경에서 고르는 중"], speech: `${t.name}, 안경에서 경로를 고르세요. 가장 빠른 길은 ${speakOption(plan.options[0]!, 0).replace(/^1번, /, "")}.`, routes });
           return true;
         }

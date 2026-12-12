@@ -10,6 +10,7 @@ import type { RoadFeed } from "./roads.js";
 import type { Ota } from "./ota.js";
 import type { Chooser } from "./chooser.js";
 import { VOICE_MAX_BYTES } from "./voice.js";
+import { cleanForWire } from "./wire.js";
 
 /** 이 간격으로 ping, 다음 ping 때까지 pong 이 없으면 끊는다 (최대 2배 시간 안에 정리) */
 // 30초 (안경 배터리: 안경 쪽 ping 25초와 함께 Wi-Fi 를 덜 깨운다). 죽은 연결은 최대 60초 안에 정리
@@ -94,7 +95,8 @@ export function startGlassServer(opts: {
   });
 
   const send = (ws: WebSocket, data: unknown) => {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));
+    // 좌표 정리(연속 중복 점·길이 0 구간 빼기)는 여기 한 곳에서. 내부 상태는 그대로 (wire.ts)
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(cleanForWire(data)));
   };
 
   wss.on("connection", (ws, req) => {
