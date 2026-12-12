@@ -41,6 +41,12 @@ Slack 앱 설정에 필요한 것: Socket Mode 켜기, App-Level Token(`connecti
 | `POST /route` | `{"to":"왕십리역","lat":..,"lon":..}` 또는 `{"to","from"}` | 경로 시작. 출발지가 없으면 마지막 받은 위치. 응답에 `speech` |
 | `POST /transit` | `{"to","lat","lon"}` 또는 `{"to","from"}` | 대중교통 후보 최대 5개 (`options`, `speech`). 안경에서 경로를 고르는 경우(`choosing: true`)엔 안경에 띄운 것과 같은 카드 `routes`(RouteCard[], 경로선 포함·실시간 없음)도 |
 | `POST /transit/select` | `{"option":1}` | 후보 선택(1부터) → 안경 안내 시작 |
+
+길찾기 흐름은 **새로 누른 요청이 이긴다** (`src/api.ts` 흐름 번호):
+- 안경 `go`·`POST /route`·`POST /transit`·음성 검색이 올 때마다 새 흐름이 시작되고, 떠 있는 고르기는 바로 닫힌다(`choose-done`). 앞 흐름은 고르기를 띄우거나 안내를 시작하기 전에 자기가 최신인지 보고, 아니면 **아무것도 시작하지 않고 알림도 없이** 끝난다(로그 `flow N superseded`). 카카오 응답 순서가 뒤집혀도 마지막에 보낸 요청만 남는다. 찾는 사이 대체된 HTTP 요청은 `200 {"superseded":true,"speech":"새 요청으로 바뀌었습니다."}`.
+- **대체된 고르기는 0번으로 가지 않는다.** 고르기 시간 초과(60초)만 지금처럼 0번(가장 빠른 길)으로 진행한다. 옛 `choose` id 로 온 `chosen` 은 무시.
+- 같은 `/route`·`/transit` 본문이 30초 안에 다시 오면 단축어 재시도로 보고 지난 응답을 준다(새 흐름 아님). 본문에 `"fresh": true` 가 있으면(폰 앱이 다시 누름) 이것을 건너뛰고 새로 계산한다.
+- 안내 중 새 길찾기가 오면 새 안내로 바뀌는 것은 그대로.
 | `POST /nav` | `{"action":"next"\|"prev"\|"stop"}` | 수동 진행 |
 | `GET /status` | | 현재 상태와 단계 목록 |
 

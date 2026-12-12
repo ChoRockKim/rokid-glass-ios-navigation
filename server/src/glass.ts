@@ -34,13 +34,13 @@ export function startGlassServer(opts: {
   /** 안경 앱 OTA (/app/*) */
   ota?: Ota;
   /** 안경 메뉴 즐겨찾기: 목록, 고른 곳으로 안내 시작(결과 문장) */
-  favorites?: { list: () => unknown; go: (id: string, mode: "walk" | "transit") => Promise<string> };
+  favorites?: { list: () => unknown; go: (id: string, mode: "walk" | "transit") => Promise<string | null> };
   /** 안경 메뉴 "버스·지하철 시간": 지금 위치 주변 정류장·역 실시간 도착 */
   nearby?: () => Promise<unknown>;
   /** 안경 마이크 음성(WAV)으로 목적지 찾기 → 결과 문장 */
-  voice?: (audio: Buffer) => Promise<string>;
+  voice?: (audio: Buffer) => Promise<string | null>;
   /** 안경이 스스로 알아들은 글자(인식 후보들)로 목적지 찾기 → 결과 문장 */
-  voiceText?: (texts: string[]) => Promise<string>;
+  voiceText?: (texts: string[]) => Promise<string | null>;
   /** 목적지 후보 선택지. ?choose=1 로 연결한 화면(안경 APK)에만 띄운다 */
   chooser?: Chooser;
 }): Server {
@@ -156,7 +156,8 @@ export function startGlassServer(opts: {
             log(`favorite go failed: ${e instanceof Error ? e.message : String(e)}`);
             return "경로 찾기 실패";
           })
-          .then((text) => send(ws, { type: "notice", text }));
+          // null = 더 새 길찾기에 대체됨: 알림 없이
+          .then((text) => text && send(ws, { type: "notice", text }));
       } else if (msg.type === "voice") {
         const b64 = typeof msg.audio === "string" ? msg.audio : "";
         const audio = Buffer.from(b64, "base64");
@@ -168,7 +169,7 @@ export function startGlassServer(opts: {
               log(`voice failed: ${e instanceof Error ? e.message : String(e)}`);
               return "음성 검색 실패";
             })
-            .then((text) => send(ws, { type: "notice", text }));
+            .then((text) => text && send(ws, { type: "notice", text }));
       } else if (msg.type === "voice-text") {
         const texts = (Array.isArray(msg.texts) ? msg.texts : []).filter((t): t is string => typeof t === "string").map((t) => t.slice(0, 100)).slice(0, 5);
         if (!opts.voiceText) send(ws, { type: "notice", text: "서버에서 음성 검색을 지원하지 않음" });
@@ -178,7 +179,7 @@ export function startGlassServer(opts: {
               log(`voice-text failed: ${e instanceof Error ? e.message : String(e)}`);
               return "음성 검색 실패";
             })
-            .then((text) => send(ws, { type: "notice", text }));
+            .then((text) => text && send(ws, { type: "notice", text }));
       } else if (msg.type === "chosen") opts.chooser?.answer(Number(msg.id), Number(msg.index));
       else if (msg.type === "stop") {
         log("glass: stop");

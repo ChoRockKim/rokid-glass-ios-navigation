@@ -19,7 +19,7 @@ import type { Recent } from "./recent.js";
 import { messageFor, formatMinutes, type Navigator, type Position } from "./navigation.js";
 import { formatDistance } from "./guide.js";
 import { planRoute, resolvePlace, type PlaceInput } from "./planner.js";
-import type { Chooser } from "./chooser.js";
+import { SUPERSEDED, type Chooser } from "./chooser.js";
 import { buildTransitGuide, pendingTransit, planTransit, routeCard, routeCardsFor, speakOption, summarizeOption, type RouteCard, type TransitPlan } from "./transit.js";
 import { distanceM } from "./guide.js";
 import { safeEqual, tokenFrom } from "./auth.js";
@@ -122,6 +122,13 @@ export function parsePositions(body: unknown): Position[] | null {
   return [{ lat, lon, acc: num(b.acc ?? b.accuracy), ts: tst !== undefined ? tst * 1000 : Date.now() }];
 }
 
+/** 더 새 길찾기 흐름이 시작돼 이 흐름은 아무것도 시작하지 않고 끝낸다 (알림도 없음) */
+class Superseded extends Error {
+  constructor(readonly flow: number) {
+    super(`flow ${flow} superseded`);
+  }
+}
+
 export function createApi(deps: ApiDeps) {
   const { nav, apiToken, kakaoKey, log, notify, pairing, chooser, favorites, recents, stt, providers = [] } = deps;
 
@@ -129,6 +136,19 @@ export function createApi(deps: ApiDeps) {
   let lastLocLog = { key: "", at: 0 };
   /** 음성 검색은 한 번에 하나 (고르는 중에 또 오면 앞 선택지가 기본값으로 끝나 엉뚱한 곳으로 안내가 시작됨) */
   let voiceBusy = false;
+  /**
+   * 길찾기 흐름 번호: 새로 누른 요청이 이긴다. go(안경)·/route·/transit·음성 검색이 시작될 때마다 올리고, 떠 있는 고르기는
+   * 바로 "대체됨"으로 닫는다. 각 흐름은 고르기(ask)·안내 시작(nav.start) 전에 자기가 아직 최신인지 확인하고, 아니면 Superseded
+   */
+  let flowSeq = 0;
+  function newFlow(): number {
+    const id = ++flowSeq;
+    chooser?.supersede();
+    return id;
+  }
+  function checkFlow(flow: number) {
+    if (flow !== flowSeq) throw new Superseded(flow);
+  }
   const candLabel = (c: PlaceCandidate) => (c.distance === null ? c.name : `${c.name} · ${formatDistance(c.distance)}`);
 
   /** 출발지를 정하고 그 근처에서 목적지 후보를 찾는다 */
@@ -155,16 +175,21 @@ export function createApi(deps: ApiDeps) {
     }));
   }
 
-  /** 안경에서 고르기. 고른 번호 (시간이 지나면 0 = 첫 번째), 취소면 null */
-  async function pickOnGlasses(title: string, items: string[], plan?: TransitPlan): Promise<number | null> {
-    const i = await chooser!.ask(title, items, plan ? await cardsForGlasses(plan) : undefined);
-    log(`choose: ${title} → ${i === null ? "default" : i === -1 ? "cancel" : `#${i + 1}`}`);
+  /** 안경에서 고르기. 고른 번호 (시간이 지나면 0 = 첫 번째), 취소면 null. 새 흐름에 대체되면 Superseded (0번으로 가지 않음) */
+  async function pickOnGlasses(flow: number, title: string, items: string[], plan?: TransitPlan): Promise<number | null> {
+    const cards = plan ? await cardsForGlasses(plan) : undefined;
+    checkFlow(flow);
+    const i = await chooser!.ask(title, items, cards);
+    log(`choose: ${title} → ${i === null ? "default" : i === -1 ? "cancel" : i === SUPERSEDED ? "superseded" : `#${i + 1}`}`);
+    if (i === SUPERSEDED) throw new Superseded(flow);
+    checkFlow(flow);
     return i === -1 ? null : (i ?? 0);
   }
 
   /** 도보 안내 시작. 단축어가 읽을 문장을 돌려준다 */
-  async function startWalk(f: Place, t: Place): Promise<string> {
+  async function startWalk(flow: number, f: Place, t: Place): Promise<string> {
     const planned = await planRoute(pt(f), pt(t), kakaoKey);
+    checkFlow(flow);
     nav.start({ ...planned, startedBy: "api" });
     recents?.add(t);
     const a = nav.current!;
@@ -192,9 +217,10 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
-  async function startTransitOption(plan: TransitPlan, i: number): Promise<string> {
+  async function startTransitOption(flow: number, plan: TransitPlan, i: number): Promise<string> {
     const option = plan.options[i]!;
     const { guide, route: r } = await buildTransitGuide(plan, option, kakaoKey);
+    checkFlow(flow);
     nav.start({ from: plan.from, to: plan.to, route: r, guide, mode: "transit", startedBy: "api" });
     recents?.add(plan.to);
     notify?.(`:bus: *${summarizeOption(option, i)}* (단축어에서 시작)`);
@@ -208,6 +234,7 @@ export function createApi(deps: ApiDeps) {
     void job()
       .then((text) => chooser?.notice(text ?? `${what} 취소`))
       .catch((e) => {
+        if (e instanceof Superseded) return log(e.message); // 알림 없이
         log(`glasses flow failed: ${e instanceof Error ? e.message : String(e)}`);
         chooser?.notice("경로 찾기 실패");
       });
@@ -236,33 +263,46 @@ export function createApi(deps: ApiDeps) {
     };
   }
 
-  /** 안경 메뉴에서 고른 즐겨찾기로 안내 시작 (출발 = 마지막으로 받은 위치). 결과 문장 */
-  async function goFavorite(id: string, mode: "walk" | "transit"): Promise<string> {
+  /** 안경 메뉴에서 고른 즐겨찾기로 안내 시작 (출발 = 마지막으로 받은 위치). 결과 문장, 새 흐름에 대체됐으면 null (알림 없음) */
+  async function goFavorite(id: string, mode: "walk" | "transit"): Promise<string | null> {
+    const flow = newFlow();
     const fav = id.startsWith("r:") ? recents?.get(id.slice(2)) : favorites?.get(id);
     if (!fav) return "목적지를 찾지 못함";
     const p = nav.lastKnownPosition;
     if (!p) return "현재 위치 없음 (Overland 확인)";
     const f: Place = { name: "현재 위치", address: "", x: p.lon, y: p.lat };
     const t: Place = { name: fav.name, address: fav.address, x: fav.x, y: fav.y };
-    log(`${id.startsWith("r:") ? "recent" : "favorite"}: ${fav.name} (${mode})`);
-    return goPlace(f, t, mode);
+    log(`${id.startsWith("r:") ? "recent" : "favorite"}: ${fav.name} (${mode}) flow ${flow}`);
+    return quietIfSuperseded(goPlace(flow, f, t, mode));
+  }
+
+  /** 대체된 흐름은 null (안경에 알림을 보내지 않음) */
+  async function quietIfSuperseded(job: Promise<string>): Promise<string | null> {
+    try {
+      return await job;
+    } catch (e) {
+      if (!(e instanceof Superseded)) throw e;
+      log(e.message);
+      return null;
+    }
   }
 
   /** 현재 위치에서 t 로 안내 시작: 가까우면 도보, 멀면 대중교통 후보를 안경에서 고름. 결과 문장 */
-  async function goPlace(f: Place, t: Place, mode: "walk" | "transit"): Promise<string> {
+  async function goPlace(flow: number, f: Place, t: Place, mode: "walk" | "transit"): Promise<string> {
     const fav = t;
     if (mode === "walk") {
-      await startWalk(f, t);
+      await startWalk(flow, f, t);
       return `${fav.name} 도보 안내 시작`;
     }
     const plan = await transitOrWalk(f, t);
+    checkFlow(flow);
     if (typeof plan === "string") {
-      await startWalk(f, t);
+      await startWalk(flow, f, t);
       return `${fav.name} 도보 안내 (${plan.startsWith("가까워") ? "가까움" : "대중교통 없음"})`;
     }
-    const k = plan.options.length > 1 && chooser?.available ? await pickOnGlasses(`경로 선택 · ${fav.name}`, plan.options.map(summarizeOption), plan) : 0;
+    const k = plan.options.length > 1 && chooser?.available ? await pickOnGlasses(flow, `경로 선택 · ${fav.name}`, plan.options.map(summarizeOption), plan) : 0;
     if (k === null) return "경로 선택 취소";
-    await startTransitOption(plan, k);
+    await startTransitOption(flow, plan, k);
     return `${fav.name} 안내 시작`;
   }
 
@@ -271,9 +311,9 @@ export function createApi(deps: ApiDeps) {
    * "들은 말: …" 제목으로 안경에 띄워 고르게 한다 (잘못 알아들었으면 뒤로 = 취소하고 다시 말하기).
    * 후보가 하나여도 확인을 받는다. 고르면 즐겨찾기와 같은 규칙 (가까우면 도보, 멀면 대중교통)
    */
-  async function goVoice(audio: Buffer): Promise<string> {
+  async function goVoice(audio: Buffer): Promise<string | null> {
     if (!stt) return "서버에 음성 인식 키가 없음";
-    return oneAtATime(async () => {
+    return oneAtATime(async (flow) => {
       let heard: string;
       try {
         heard = await stt!(audio, savedPlaces().map((x) => x.name));
@@ -281,7 +321,7 @@ export function createApi(deps: ApiDeps) {
         log(`voice: ${e instanceof Error ? e.message : String(e)}`);
         return e instanceof SttError ? e.message : "음성 인식 실패";
       }
-      return voiceFlow([heard]);
+      return voiceFlow(flow, [heard]);
     });
   }
 
@@ -289,15 +329,16 @@ export function createApi(deps: ApiDeps) {
    * 안경이 스스로 알아들은 글자 (안드로이드 음성 인식, 키 없음). texts = 인식 후보 (가장 그럴듯한 것부터).
    * 그다음은 서버 음성 인식과 같은 흐름
    */
-  async function goVoiceText(texts: string[]): Promise<string> {
-    return oneAtATime(() => voiceFlow(texts));
+  async function goVoiceText(texts: string[]): Promise<string | null> {
+    return oneAtATime((flow) => voiceFlow(flow, texts));
   }
 
-  async function oneAtATime(job: () => Promise<string>): Promise<string> {
+  /** 음성 검색도 새 길찾기 흐름 (앞 고르기를 닫는다). 대체되면 null */
+  async function oneAtATime(job: (flow: number) => Promise<string>): Promise<string | null> {
     if (voiceBusy) return "앞의 음성 검색을 처리하는 중 · 끝난 뒤 다시";
     voiceBusy = true;
     try {
-      return await job();
+      return await quietIfSuperseded(job(newFlow()));
     } finally {
       voiceBusy = false;
     }
@@ -308,7 +349,7 @@ export function createApi(deps: ApiDeps) {
     ...(recents?.list() ?? []).map((x) => ({ name: x.name, address: x.address, x: x.x, y: x.y })),
   ];
 
-  async function voiceFlow(heardList: string[]): Promise<string> {
+  async function voiceFlow(flow: number, heardList: string[]): Promise<string> {
     const saved = savedPlaces();
     const alts = [...new Set(heardList.map(cleanSpoken).filter(Boolean))].slice(0, 3);
     const spoken = alts[0] ?? "";
@@ -340,9 +381,9 @@ export function createApi(deps: ApiDeps) {
     ].slice(0, 6);
     if (!options.length) return `"${spoken}" 을(를) 찾지 못함 · 다시 말해 주세요`;
     if (!chooser?.available) return "안경 화면 연결 없음";
-    const i = await pickOnGlasses(`들은 말: "${shown}"`, options.map((o) => o.label));
+    const i = await pickOnGlasses(flow, `들은 말: "${shown}"`, options.map((o) => o.label));
     if (i === null) return "취소 · 다시 말하려면 메뉴 > 말해서 찾기";
-    return goPlace(f, options[i]!.place, "transit");
+    return goPlace(flow, f, options[i]!.place, "transit");
   }
 
   /**
@@ -520,12 +561,14 @@ export function createApi(deps: ApiDeps) {
       if (route === "POST /route") {
         const b = body as Record<string, unknown>;
         const dk = dedupeKey(route, b);
-        const again = replay(dk);
+        // fresh: true (폰 앱이 다시 누름) 면 지난 응답을 주지 않고 새로 계산. 단축어(필드 없음)는 재시도 방지 그대로
+        const again = b.fresh === true ? undefined : replay(dk);
         if (again !== undefined) {
           log(`api ${route}: 같은 요청 ${DEDUPE_MS / 1000}초 안에 다시 옴 → 지난 응답`);
           send(res, 200, again);
           return true;
         }
+        const flow = newFlow();
         const reply = (x: unknown) => {
           remember(dk, x);
           send(res, 200, x);
@@ -546,16 +589,16 @@ export function createApi(deps: ApiDeps) {
           // 같은 이름 지점이 여럿 → 안경에서 고르게 하고 단축어에는 바로 응답
           log(`choose: ${to} → ${cands.length} candidates`);
           continueOnGlasses("목적지 선택", async () => {
-            const i = await pickOnGlasses(`목적지 선택 · ${to}`, cands.map(candLabel));
+            const i = await pickOnGlasses(flow, `목적지 선택 · ${to}`, cands.map(candLabel));
             if (i === null) return null;
             const t = cands[i]!;
-            await startWalk(f, t);
+            await startWalk(flow, f, t);
             return `${t.name} 안내 시작`;
           });
           reply({ active: false, choosing: true, to, speech: `안경에서 ${to} ${cands.length}곳 중 고르세요.` });
           return true;
         }
-        const speech = await startWalk(f, cands[0]!);
+        const speech = await startWalk(flow, f, cands[0]!);
         // 단축어가 바로 읽어 줄 수 있게 speech 문구도 준다
         reply({ ...summary(), speech });
         return true;
@@ -564,12 +607,14 @@ export function createApi(deps: ApiDeps) {
       if (route === "POST /transit") {
         const b = body as Record<string, unknown>;
         const dk = dedupeKey(route, b);
-        const again = replay(dk);
+        // fresh: true (폰 앱이 다시 누름) 면 지난 응답을 주지 않고 새로 계산. 단축어(필드 없음)는 재시도 방지 그대로
+        const again = b.fresh === true ? undefined : replay(dk);
         if (again !== undefined) {
           log(`api ${route}: 같은 요청 ${DEDUPE_MS / 1000}초 안에 다시 옴 → 지난 응답`);
           send(res, 200, again);
           return true;
         }
+        const flow = newFlow();
         const reply = (x: unknown) => {
           remember(dk, x);
           send(res, 200, x);
@@ -589,17 +634,18 @@ export function createApi(deps: ApiDeps) {
           // 목적지와 대중교통 후보 모두 안경에서 고른다. 예전 단축어("목록에서 선택")가 비지 않게 한 줄을 준다
           log(`choose: ${to} → ${cands.length} candidates (transit)`);
           continueOnGlasses("선택", async () => {
-            const i = await pickOnGlasses(`목적지 선택 · ${to}`, cands.map(candLabel));
+            const i = await pickOnGlasses(flow, `목적지 선택 · ${to}`, cands.map(candLabel));
             if (i === null) return null;
             const t = cands[i]!;
             const plan = await transitOrWalk(f, t);
+            checkFlow(flow);
             if (typeof plan === "string") {
-              await startWalk(f, t);
+              await startWalk(flow, f, t);
               return `${t.name} 도보 안내 시작`;
             }
-            const k = plan.options.length > 1 ? await pickOnGlasses(`경로 선택 · ${t.name}`, plan.options.map(summarizeOption), plan) : 0;
+            const k = plan.options.length > 1 ? await pickOnGlasses(flow, `경로 선택 · ${t.name}`, plan.options.map(summarizeOption), plan) : 0;
             if (k === null) return null;
-            await startTransitOption(plan, k);
+            await startTransitOption(flow, plan, k);
             return `${t.name} 안내 시작`;
           });
           reply({ choosing: true, to, options: ["① 안경에서 고르는 중"], speech: `안경에서 ${to} ${cands.length}곳 중 고르세요.` });
@@ -607,8 +653,9 @@ export function createApi(deps: ApiDeps) {
         }
         const t = cands[0]!;
         const plan = await transitOrWalk(f, t);
+        checkFlow(flow);
         if (typeof plan === "string") {
-          await startWalk(f, t);
+          await startWalk(flow, f, t);
           pendingTransit.set(null);
           selectReply = { at: Date.now(), speech: "도보로 안내 중입니다." };
           const a = nav.current!;
@@ -625,7 +672,7 @@ export function createApi(deps: ApiDeps) {
         }
         // 경로 고르기는 안경에서만 (단축어는 목적지만 보낸다). 후보가 하나면 바로 시작
         if (plan.options.length === 1) {
-          const speech = await startTransitOption(plan, 0);
+          const speech = await startTransitOption(flow, plan, 0);
           selectReply = { at: Date.now(), speech: "안내 중입니다." };
           pendingTransit.set(null);
           reply({ ...summary(), options: ["① 안내 중"], speech });
@@ -634,9 +681,9 @@ export function createApi(deps: ApiDeps) {
         if (chooser?.available) {
           log(`choose: ${t.name} → ${plan.options.length} 경로 (안경)`);
           continueOnGlasses("경로 선택", async () => {
-            const k = await pickOnGlasses(`경로 선택 · ${t.name}`, plan.options.map(summarizeOption), plan);
+            const k = await pickOnGlasses(flow, `경로 선택 · ${t.name}`, plan.options.map(summarizeOption), plan);
             if (k === null) return null;
-            await startTransitOption(plan, k);
+            await startTransitOption(flow, plan, k);
             return `${t.name} 안내 시작`;
           });
           // 예전 단축어(목록에서 선택이 남아 있는 것)도 깨지지 않게 한 줄. routes = 안경에 띄운 것과 같은 카드(경로선 포함, 실시간 없음)
@@ -645,7 +692,7 @@ export function createApi(deps: ApiDeps) {
           return true;
         }
         // 안경이 연결돼 있지 않으면 가장 빠른 경로로 바로 시작 (단축어에서 고르지 않는다)
-        const speech = await startTransitOption(plan, 0);
+        const speech = await startTransitOption(flow, plan, 0);
         selectReply = { at: Date.now(), speech: "안내 중입니다." };
         pendingTransit.set(null);
         reply({ ...summary(), options: ["① 안내 중"], speech: `안경이 연결돼 있지 않아 가장 빠른 경로로 안내합니다. ${speech.replace(/^1번 경로로 안내합니다\. /, "")}` });
@@ -674,7 +721,7 @@ export function createApi(deps: ApiDeps) {
         const plan = pendingTransit.get();
         if (!plan) throw new HttpError(400, "먼저 대중교통 후보를 조회하세요.");
         if (!plan.options[n - 1]) throw new HttpError(400, `후보 번호는 1~${plan.options.length} 입니다.`);
-        const speech = await startTransitOption(plan, n - 1);
+        const speech = await startTransitOption(flowSeq, plan, n - 1);
         send(res, 200, { ...summary(), speech });
         return true;
       }
@@ -736,7 +783,11 @@ export function createApi(deps: ApiDeps) {
         return true;
       }
     } catch (e) {
-      if (e instanceof HttpError) send(res, e.status, { error: e.message });
+      if (e instanceof Superseded) {
+        // 같은 요청을 처리하는 사이 더 새 요청이 옴: 아무것도 시작하지 않았다 (지난 응답으로 기억하지도 않음)
+        log(`api ${route}: ${e.message}`);
+        send(res, 200, { superseded: true, speech: "새 요청으로 바뀌었습니다." });
+      } else if (e instanceof HttpError) send(res, e.status, { error: e.message });
       else if (e instanceof KakaoError) {
         log(`api ${route}: ${e.message}`);
         send(res, 502, { error: e.message, speech: e.message });

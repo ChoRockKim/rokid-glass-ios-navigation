@@ -12,6 +12,11 @@ export type ChooseMessage =
   | { type: "notice"; text: string };
 
 export const CHOOSE_TIMEOUT_MS = 60_000;
+/**
+ * ask 결과: 새 길찾기 흐름이 시작돼 이 질문이 대체됨. 호출한 쪽은 0번으로 진행하지 않고 조용히 끝낸다
+ * (취소와 같지만 "…취소" 알림도 보내지 않는다). 시간 초과(null → 0번 진행)와 다르다
+ */
+export const SUPERSEDED = -2;
 
 export class Chooser {
   private screens = new Set<(m: ChooseMessage) => void>();
@@ -30,10 +35,10 @@ export class Chooser {
     return this.screens.size > 0;
   }
 
-  /** 고른 번호(0부터), 취소면 -1, 화면이 없거나 시간이 지나면 null */
+  /** 고른 번호(0부터), 취소면 -1, 새 질문·새 흐름에 대체되면 SUPERSEDED(-2), 화면이 없거나 시간이 지나면 null */
   ask(title: string, items: string[], routes?: RouteCard[]): Promise<number | null> {
     if (!this.available || items.length === 0) return Promise.resolve(null);
-    this.finish(null); // 이전 질문은 기본값으로 끝낸다
+    this.finish(SUPERSEDED); // 이전 질문은 "대체됨"으로 끝낸다 (0번으로 진행하지 않음)
     const id = ++this.seq;
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.finish(null), this.timeoutMs);
@@ -47,7 +52,12 @@ export class Chooser {
     for (const send of this.screens) send({ type: "notice", text });
   }
 
-  /** 안경이 보낸 답. index -1 = 취소 */
+  /** 떠 있는 고르기를 "대체됨"으로 닫는다 (choose-done 을 보냄). 새 길찾기 흐름이 시작될 때 */
+  supersede() {
+    this.finish(SUPERSEDED);
+  }
+
+  /** 안경이 보낸 답. index -1 = 취소. 지금 떠 있는 질문이 아닌 id 의 답은 무시 */
   answer(id: number, index: number) {
     if (this.pending?.id !== id) return;
     this.finish(Number.isInteger(index) && index >= -1 ? index : null);
