@@ -20,6 +20,7 @@ const dest = { lon: lastPoint[0], lat: lastPoint[1] + 0.002 };
 let srv: Server;
 let walkHits = 0;
 let walkDelayMs = 0;
+let walkFail = false;
 before(async () => {
   srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -29,6 +30,7 @@ before(async () => {
     if (u.pathname.endsWith("publictraffic")) return res.end(JSON.stringify(twoRoutes));
     if (u.pathname.endsWith("walk")) {
       walkHits++;
+      if (walkFail) return res.writeHead(500).end("{}");
       const sx = Number(u.searchParams.get("start_x"));
       const sy = Number(u.searchParams.get("start_y"));
       const ex = Number(u.searchParams.get("end_x"));
@@ -50,6 +52,7 @@ after(() => srv.close());
 beforeEach(async () => {
   walkHits = 0;
   walkDelayMs = 0;
+  walkFail = false;
   (await import("./transit.js")).resetWalkMemo();
 });
 
@@ -118,6 +121,7 @@ test("앞뒤 도보: 카드의 walkBefore/walkAfter 는 고른 뒤 안내가 쓰
   assert.equal(walkHits, 2); // 앞 1 + 뒤 1
   assert.ok(card!.walkBefore && card!.walkAfter);
   assert.equal(card!.walkBefore.length, 3); // 곧은 점은 빠지고 꺾임만
+  assert.deepEqual([card!.walkBeforeMin, card!.walkBeforeM, card!.walkAfterMin, card!.walkAfterM], [3, 230, 3, 230]); // 가짜 카카오 도보: 200초, 230m
   const { guide } = await buildTransitGuide(plan, plan.options[0]!, "k");
   assert.equal(walkHits, 2, "기억한 도보를 그대로 씀");
   const q = (p: LonLat) => [Math.round(p[0] * 1e5) / 1e5, Math.round(p[1] * 1e5) / 1e5];
@@ -176,4 +180,43 @@ test("/transit 응답과 안경 choose 메시지 양쪽에 경로선", async () 
   assert.deepEqual(m.routes, res.routes);
   chooser.answer(m.id!, -1); // 취소
   http.close();
+});
+
+test("앞뒤 도보 시간·거리: 있음 / 앞만 / 뒤만 / 없음, minutes·walkMinutes 는 그대로, cleanCard 뒤에도 남는다", async () => {
+  const { parseTransit } = await import("./kakao.js");
+  const { routeCard } = await import("./transit.js");
+  const { cleanCard } = await import("./wire.js");
+  const r = parseTransit(raw).routes[0]!;
+  const walk = (time: number, distance: number, pts: LonLat[]) => ({ totalTime: time, totalDistance: distance, steps: [{ guidance: "", distance, time, x: pts[0]![0], y: pts[0]![1], points: pts }] });
+  const before = walk(200, 230.4, [[origin.lon, origin.lat], firstPoint]);
+  const after = walk(20, 31, [lastPoint, lastPoint]); // 선은 한 점이라 walkAfter 는 빠지지만 시간은 있다
+  const plain = routeCard(r);
+  const both = cleanCard(routeCard(r, { before, after }));
+  const onlyBefore = cleanCard(routeCard(r, { before, after: null }));
+  const onlyAfter = cleanCard(routeCard(r, { before: null, after }));
+  const none = cleanCard(routeCard(r, { before: null, after: null }));
+
+  assert.deepEqual([both.walkBeforeMin, both.walkBeforeM, both.walkAfterMin, both.walkAfterM], [3, 230, 1, 31]); // 200초 → 3분, 20초 → 최소 1분
+  assert.ok(both.walkBefore && !both.walkAfter);
+  assert.deepEqual([onlyBefore.walkBeforeMin, onlyBefore.walkBeforeM, onlyBefore.walkAfterMin, onlyBefore.walkAfterM], [3, 230, undefined, undefined]);
+  assert.deepEqual([onlyAfter.walkBeforeMin, onlyAfter.walkBeforeM, onlyAfter.walkAfterMin, onlyAfter.walkAfterM], [undefined, undefined, 1, 31]);
+  for (const k of ["walkBeforeMin", "walkBeforeM", "walkAfterMin", "walkAfterM", "walkBefore", "walkAfter"]) assert.equal(k in none, false, k);
+  for (const c of [both, onlyBefore, onlyAfter, none]) {
+    assert.equal(c.minutes, plain.minutes);
+    assert.equal(c.walkMinutes, plain.walkMinutes);
+    assert.deepEqual(c.legs.map((l) => l.minutes), plain.legs.map((l) => l.minutes));
+  }
+  // 기존 필드 뒤에
+  assert.deepEqual(Object.keys(both), ["minutes", "transfers", "fare", "walkMinutes", "legs", "walkBefore", "walkBeforeMin", "walkBeforeM", "walkAfterMin", "walkAfterM"]);
+});
+
+test("앞뒤 도보 길찾기가 실패하면 선도 시간도 없이 (카드는 그대로)", async () => {
+  const { parseTransit } = await import("./kakao.js");
+  const { routeCardsFor } = await import("./transit.js");
+  walkFail = true;
+  const plan = { from: { name: "출발", address: "", x: origin.lon, y: origin.lat }, to: { name: "도착", address: "", x: dest.lon, y: dest.lat }, options: parseTransit(raw).routes };
+  const [card] = await routeCardsFor(plan, "k");
+  assert.ok(walkHits >= 2);
+  for (const k of ["walkBeforeMin", "walkBeforeM", "walkAfterMin", "walkAfterM", "walkBefore", "walkAfter"]) assert.equal(k in card!, false, k);
+  assert.ok(card!.legs.every((l) => l.path && l.path.length >= 2));
 });

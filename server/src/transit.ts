@@ -72,6 +72,14 @@ export interface RouteCard {
    */
   walkBefore?: [number, number][];
   walkAfter?: [number, number][];
+  /**
+   * 앞뒤 도보의 카카오 도보 길찾기 시간(분, 다른 legs 와 같은 식: max(1, round(초/60)))과 거리(m).
+   * 앞뒤 도보를 구했을 때만 (선이 짧아 walkBefore 가 빠져도 시간은 있다). minutes·walkMinutes 에는 넣지 않는다(예전 화면·단축어 그대로)
+   */
+  walkBeforeMin?: number;
+  walkBeforeM?: number;
+  walkAfterMin?: number;
+  walkAfterM?: number;
 }
 
 /** 카드 하나의 경로선 점 수 상한 (넘으면 허용 오차를 키워 다시 줄인다) */
@@ -173,6 +181,8 @@ export function routeCard(r: TransitRoute, access?: AccessWalks): RouteCard {
     ...card,
     ...(wb!.length >= 2 ? { walkBefore: wb } : {}),
     ...(wa!.length >= 2 ? { walkAfter: wa } : {}),
+    ...(access?.before ? { walkBeforeMin: min(access.before.totalTime), walkBeforeM: Math.round(access.before.totalDistance) } : {}),
+    ...(access?.after ? { walkAfterMin: min(access.after.totalTime), walkAfterM: Math.round(access.after.totalDistance) } : {}),
   };
 }
 

@@ -67,23 +67,27 @@ export function cleanRoads<R extends { lines: Pt[][]; major: boolean[]; kinds: u
 
 type Card = { legs: { path?: Pt[] }[]; walkBefore?: Pt[]; walkAfter?: Pt[] };
 
-/** RouteCard 경로선: 중복 제거 뒤 2점 미만이면 그 필드를 뺀다 (선택 필드라 빠져도 예전과 같다) */
+/** RouteCard 경로선: 중복 제거 뒤 2점 미만이면 그 필드를 뺀다 (선택 필드라 빠져도 예전과 같다). 다른 필드·순서는 그대로 */
 export function cleanCard<C extends Card>(c: C): C {
   const fix = (p: Pt[] | undefined) => {
     if (!p) return undefined;
     const d = dedupeLine(p);
     return d.length >= 2 ? d : undefined;
   };
-  const out: C = { ...c, legs: c.legs.map((l) => {
-    const { path, ...rest } = l;
-    const f = fix(path);
-    return f ? { ...rest, path: f } : rest;
-  }) };
-  delete out.walkBefore;
-  delete out.walkAfter;
-  const wb = fix(c.walkBefore);
-  const wa = fix(c.walkAfter);
-  return { ...out, ...(wb ? { walkBefore: wb } : {}), ...(wa ? { walkAfter: wa } : {}) };
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (k === "legs") {
+      out.legs = c.legs.map((l) => {
+        const { path, ...rest } = l;
+        const f = fix(path);
+        return f ? { ...rest, path: f } : rest;
+      });
+    } else if (k === "walkBefore" || k === "walkAfter") {
+      const f = fix(v as Pt[]);
+      if (f) out[k] = f;
+    } else out[k] = v;
+  }
+  return out as C;
 }
 
 /** 보내는 메시지 하나를 정리. 해당 없는 type 은 그대로 */
