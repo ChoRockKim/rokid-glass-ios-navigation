@@ -20,7 +20,7 @@ import { messageFor, formatMinutes, type Navigator, type Position } from "./navi
 import { formatDistance } from "./guide.js";
 import { planRoute, resolvePlace, type PlaceInput } from "./planner.js";
 import type { Chooser } from "./chooser.js";
-import { buildTransitGuide, pendingTransit, planTransit, routeCard, speakOption, summarizeOption, type TransitPlan } from "./transit.js";
+import { buildTransitGuide, pendingTransit, planTransit, routeCard, routeCardsFor, speakOption, summarizeOption, type RouteCard, type TransitPlan } from "./transit.js";
 import { distanceM } from "./guide.js";
 import { safeEqual, tokenFrom } from "./auth.js";
 import type { Pairing } from "./pairing.js";
@@ -138,12 +138,25 @@ export function createApi(deps: ApiDeps) {
     return { f, cands };
   }
 
+  /**
+   * 경로 고르기 카드: 경로선(앞뒤 도보 포함)과 첫 탑승지 실시간을 동시에 (각각 최대 3초, 실패·시간 초과면 그 부분만 빼고).
+   * 고를 화면이 없으면 도보·실시간을 부르지 않는다
+   */
+  async function cardsForGlasses(plan: TransitPlan): Promise<RouteCard[]> {
+    if (!chooser?.available) return plan.options.map((o) => routeCard(o));
+    const [cards, live] = await Promise.all([routeCardsFor(plan, kakaoKey, { log }), withCardLive(plan.options, plan.options.map((o) => routeCard(o)), providers, { log })]);
+    return cards.map((c, i) => ({
+      ...c,
+      legs: c.legs.map((leg, j) => {
+        const l = live[i]?.legs[j];
+        return l?.live ? { ...leg, live: l.live, liveAt: l.liveAt } : leg;
+      }),
+    }));
+  }
+
   /** 안경에서 고르기. 고른 번호 (시간이 지나면 0 = 첫 번째), 취소면 null */
   async function pickOnGlasses(title: string, items: string[], plan?: TransitPlan): Promise<number | null> {
-    // 경로 카드면 첫 탑승지 실시간을 붙인다 (최대 3초, 실패·시간 초과면 그 카드만 빼고). 고를 화면이 없으면 부르지 않음
-    const cards = plan?.options.map(routeCard);
-    const routes = plan && cards && chooser!.available ? await withCardLive(plan.options, cards, providers, { log }) : cards;
-    const i = await chooser!.ask(title, items, routes);
+    const i = await chooser!.ask(title, items, plan ? await cardsForGlasses(plan) : undefined);
     log(`choose: ${title} → ${i === null ? "default" : i === -1 ? "cancel" : `#${i + 1}`}`);
     return i === -1 ? null : (i ?? 0);
   }
@@ -625,8 +638,9 @@ export function createApi(deps: ApiDeps) {
             await startTransitOption(plan, k);
             return `${t.name} 안내 시작`;
           });
-          // 예전 단축어(목록에서 선택이 남아 있는 것)도 깨지지 않게 한 줄
-          reply({ choosing: true, to: t.name, options: ["① 안경에서 고르는 중"], speech: `${t.name}, 안경에서 경로를 고르세요. 가장 빠른 길은 ${speakOption(plan.options[0]!, 0).replace(/^1번, /, "")}.` });
+          // 예전 단축어(목록에서 선택이 남아 있는 것)도 깨지지 않게 한 줄. routes = 안경에 띄운 것과 같은 카드(경로선 포함, 실시간 없음)
+          const routes = await routeCardsFor(plan, kakaoKey, { log });
+          reply({ choosing: true, to: t.name, options: ["① 안경에서 고르는 중"], speech: `${t.name}, 안경에서 경로를 고르세요. 가장 빠른 길은 ${speakOption(plan.options[0]!, 0).replace(/^1번, /, "")}.`, routes });
           return true;
         }
         // 안경이 연결돼 있지 않으면 가장 빠른 경로로 바로 시작 (단축어에서 고르지 않는다)

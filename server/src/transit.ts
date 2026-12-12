@@ -63,12 +63,96 @@ export interface RouteCard {
     live?: CardLive[];
     /** live 를 서버가 받아 온 시각 (ms, epoch) */
     liveAt?: number;
+    /** 이 구간의 경로선 [경도, 위도] (줄인 것). 폰 화면이 지도에 선을 그린다 */
+    path?: [number, number][];
   }[];
+  /**
+   * 카카오 대중교통 응답에 없는 앞뒤 도보 (출발지 → 첫 탑승지, 마지막 하차지 → 도착지)의 경로선.
+   * 고르면 안내가 쓰는 것과 같은 도보 경로 (buildTransitGuide 와 같은 조건·같은 기억). 못 구했거나 짧으면 없음
+   */
+  walkBefore?: [number, number][];
+  walkAfter?: [number, number][];
 }
 
-export function routeCard(r: TransitRoute): RouteCard {
+/** 카드 하나의 경로선 점 수 상한 (넘으면 허용 오차를 키워 다시 줄인다) */
+export const CARD_MAX_POINTS = 400;
+/** 경로선을 줄일 때 기본 허용 오차 (m) */
+export const PATH_TOLERANCE_M = 4;
+
+/** Douglas–Peucker. 위경도를 현지 평면(m)으로 근사해 tolM 안의 점을 뺀다 */
+export function simplifyPath(points: LonLat[], tolM: number): LonLat[] {
+  if (points.length <= 2) return points.slice();
+  const lat0 = points[0]![1];
+  const kx = 111_320 * Math.cos((lat0 * Math.PI) / 180);
+  const ky = 110_540;
+  const xy = points.map((p) => [p[0] * kx, p[1] * ky] as const);
+  const keep = new Uint8Array(points.length);
+  keep[0] = keep[points.length - 1] = 1;
+  const stack: [number, number][] = [[0, points.length - 1]];
+  while (stack.length) {
+    const [i, j] = stack.pop()!;
+    const [ax, ay] = xy[i]!;
+    const [bx, by] = xy[j]!;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    let best = -1;
+    let bestD = tolM;
+    for (let k = i + 1; k < j; k++) {
+      const [px, py] = xy[k]!;
+      const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+      const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+      if (d > bestD) {
+        bestD = d;
+        best = k;
+      }
+    }
+    if (best >= 0) {
+      keep[best] = 1;
+      stack.push([i, best], [best, j]);
+    }
+  }
+  return points.filter((_, k) => keep[k]);
+}
+
+const q5 = (x: number) => Math.round(x * 1e5) / 1e5;
+
+/** 줄이고 소수 5자리로. 반올림 뒤 같은 점이 이어지면 하나만 */
+function compact(points: LonLat[], tolM: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (const p of simplifyPath(points, tolM)) {
+    const q: [number, number] = [q5(p[0]), q5(p[1])];
+    const last = out[out.length - 1];
+    if (!last || last[0] !== q[0] || last[1] !== q[1]) out.push(q);
+  }
+  return out;
+}
+
+/** 여러 선을 함께 줄인다: 합친 점 수가 max 이하가 될 때까지 허용 오차를 두 배씩 */
+export function compactPaths(paths: LonLat[][], max = CARD_MAX_POINTS, tolM = PATH_TOLERANCE_M): [number, number][][] {
+  let tol = tolM;
+  for (;;) {
+    const out = paths.map((p) => compact(p, tol));
+    if (out.reduce((t, p) => t + p.length, 0) <= max || tol > 100_000) return out;
+    tol *= 2;
+  }
+}
+
+/** 앞뒤 도보 (buildTransitGuide 가 실제로 붙이는 것) */
+export interface AccessWalks {
+  before: WalkRoute | null;
+  after: WalkRoute | null;
+}
+
+const walkPoints = (w: WalkRoute | null): LonLat[] => (w ? w.steps.flatMap((s) => s.points) : []);
+
+/** access 를 주면 앞뒤 도보 경로선도 넣는다 */
+export function routeCard(r: TransitRoute, access?: AccessWalks): RouteCard {
   const min = (s: number) => Math.max(1, Math.round(s / 60));
-  return {
+  const before = walkPoints(access?.before ?? null);
+  const after = walkPoints(access?.after ?? null);
+  const [wb, wa, ...paths] = compactPaths([before, after, ...r.legs.map((l) => l.points)]);
+  const card: RouteCard = {
     minutes: min(r.totalTime),
     transfers: r.transfers,
     fare: r.fare,
@@ -80,6 +164,15 @@ export function routeCard(r: TransitRoute): RouteCard {
       label: l.kind === "WALKING" ? "" : l.kind === "BUS" ? `${l.lines[0] ? `${l.lines[0]}번` : "버스"}${l.lines.length > 1 ? ` 외 ${l.lines.length - 1}` : ""}` : (l.lines[0] ?? "지하철"),
       board: l.kind === "WALKING" ? "" : (l.stops[0] ?? ""),
     })),
+  };
+  // 선택 필드는 기존 필드 뒤에 (예전 클라이언트는 모르는 필드를 무시)
+  card.legs.forEach((leg, i) => {
+    if (paths[i]!.length >= 2) (leg as RouteCard["legs"][number]).path = paths[i];
+  });
+  return {
+    ...card,
+    ...(wb!.length >= 2 ? { walkBefore: wb } : {}),
+    ...(wa!.length >= 2 ? { walkAfter: wa } : {}),
   };
 }
 
@@ -141,14 +234,82 @@ export function rideStep(l: TransitLeg): GuideStep {
 
 const placeAt = (p: LonLat, name: string): Place => ({ name, address: "", x: p[0], y: p[1] });
 
+/**
+ * 도보 경로 기억: 경로 카드를 만들 때 구한 앞뒤 도보를 고른 뒤 안내에서 그대로 쓴다
+ * (카드에 그린 선과 실제 안내가 어긋나지 않게, 카카오를 두 번 부르지 않게). 실패는 기억하지 않는다
+ */
+const WALK_MEMO_MS = 10 * 60_000;
+const walkMemo = new Map<string, { at: number; job: Promise<WalkRoute> }>();
+export function resetWalkMemo() {
+  walkMemo.clear();
+}
+
 /** 앞뒤 도보를 카카오 도보 API 로 채운다. 실패하거나 짧으면 생략 */
 async function walkBetween(a: Place, b: Place, key: string): Promise<WalkRoute | null> {
   if (distanceM([a.x, a.y], [b.x, b.y]) < MIN_WALK_M) return null;
+  const k = `${a.x.toFixed(6)},${a.y.toFixed(6)}>${b.x.toFixed(6)},${b.y.toFixed(6)}`;
+  let e = walkMemo.get(k);
+  if (!e || Date.now() - e.at > WALK_MEMO_MS) {
+    const entry = { at: Date.now(), job: walkRoute(a, b, key) };
+    walkMemo.set(k, entry);
+    entry.job.catch(() => {
+      if (walkMemo.get(k) === entry) walkMemo.delete(k);
+    });
+    if (walkMemo.size > 200) walkMemo.delete(walkMemo.keys().next().value!);
+    e = entry;
+  }
   try {
-    return await walkRoute(a, b, key);
+    return await e.job;
   } catch {
     return null;
   }
+}
+
+/** 카카오가 앞뒤 도보를 안 줄 때만 도보 API 로 (buildTransitGuide 와 경로 카드가 같이 쓴다) */
+export async function accessWalks(plan: Pick<TransitPlan, "from" | "to">, option: TransitRoute, key: string): Promise<AccessWalks> {
+  const legs = option.legs;
+  const firstRide = legs.find((l) => l.kind !== "WALKING");
+  const lastRide = [...legs].reverse().find((l) => l.kind !== "WALKING");
+  const lastPoint = lastRide?.points[lastRide.points.length - 1];
+  const [before, after] = await Promise.all([
+    legs[0]?.kind !== "WALKING" && firstRide?.points[0] ? walkBetween(plan.from, placeAt(firstRide.points[0], firstRide.stops[0] ?? "탑승지"), key) : null,
+    legs[legs.length - 1]?.kind !== "WALKING" && lastPoint ? walkBetween(placeAt(lastPoint, lastRide?.stops[lastRide.stops.length - 1] ?? "하차지"), plan.to, key) : null,
+  ]);
+  return { before, after };
+}
+
+export const ROUTE_CARDS_TIMEOUT_MS = 3000;
+
+/**
+ * 경로 고르기 카드 (경로선 포함). 앞뒤 도보는 최대 timeoutMs 기다리고, 늦거나 실패한 카드는 그 도보 선만 빼고 보낸다.
+ * 절대 throw 하지 않는다
+ */
+export async function routeCardsFor(plan: TransitPlan, key: string, opts: { timeoutMs?: number; log?: (m: string) => void } = {}): Promise<RouteCard[]> {
+  const started = Date.now();
+  const got: (AccessWalks | undefined)[] = plan.options.map(() => undefined);
+  const jobs = plan.options.map((o, i) =>
+    accessWalks(plan, o, key).then(
+      (w) => void (got[i] = w),
+      () => {},
+    ),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = await Promise.race([
+    Promise.all(jobs).then(() => false),
+    new Promise<boolean>((r) => {
+      timer = setTimeout(() => r(true), opts.timeoutMs ?? ROUTE_CARDS_TIMEOUT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  const cards = plan.options.map((o, i) => {
+    try {
+      return routeCard(o, got[i]);
+    } catch {
+      return routeCard(o);
+    }
+  });
+  opts.log?.(`route cards: ${cards.length}장, 앞뒤 도보 ${got.filter(Boolean).length}/${cards.length}, ${JSON.stringify(cards).length}B, ${Date.now() - started}ms${timedOut ? " (시간 초과)" : ""}`);
+  return cards;
 }
 
 export async function buildTransitGuide(plan: TransitPlan, option: TransitRoute, key: string): Promise<{ guide: GuideStep[]; route: WalkRoute }> {
@@ -156,31 +317,26 @@ export async function buildTransitGuide(plan: TransitPlan, option: TransitRoute,
   const firstRide = legs.find((l) => l.kind !== "WALKING");
   const lastRide = [...legs].reverse().find((l) => l.kind !== "WALKING");
   const guide: GuideStep[] = [];
+  // 경로 카드와 같은 앞뒤 도보 (기억해 둔 게 있으면 그대로)
+  const access = await accessWalks(plan, option, key);
 
   // 출발지 → 첫 탑승지 (카카오가 첫 도보를 안 줄 때만)
-  if (legs[0]?.kind !== "WALKING" && firstRide?.points[0]) {
-    const w = await walkBetween(plan.from, placeAt(firstRide.points[0], firstRide.stops[0] ?? "탑승지"), key);
-    if (w) {
-      const g = buildGuide(w.steps);
-      if (g[0]) g[0].line1 = `[도보] ${firstRide.stops[0] ?? ""}까지 도보`;
-      guide.push(...g);
-    }
+  if (access.before && firstRide) {
+    const g = buildGuide(access.before.steps);
+    if (g[0]) g[0].line1 = `[도보] ${firstRide.stops[0] ?? ""}까지 도보`;
+    guide.push(...g);
   }
 
   legs.forEach((l, i) => guide.push(l.kind === "WALKING" ? walkLegStep(l, legs[i + 1]) : rideStep(l)));
 
   // 마지막 하차지 → 도착지
-  const lastPoint = lastRide?.points[lastRide.points.length - 1];
-  if (legs[legs.length - 1]?.kind !== "WALKING" && lastPoint) {
-    const w = await walkBetween(placeAt(lastPoint, lastRide?.stops[lastRide.stops.length - 1] ?? "하차지"), plan.to, key);
-    if (w) {
-      const g = buildGuide(w.steps);
-      if (g[0]) {
-        g[0].turn = "walk";
-        g[0].line1 = `[도보] ${lastRide?.stops[lastRide.stops.length - 1] ?? ""}에서 도보`;
-      }
-      guide.push(...g);
+  if (access.after) {
+    const g = buildGuide(access.after.steps);
+    if (g[0]) {
+      g[0].turn = "walk";
+      g[0].line1 = `[도보] ${lastRide?.stops[lastRide.stops.length - 1] ?? ""}에서 도보`;
     }
+    guide.push(...g);
   }
 
   const totalDistance = guide.reduce((t, s) => t + s.distance, 0);

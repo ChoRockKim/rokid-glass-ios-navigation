@@ -48,7 +48,7 @@ beforeEach(() => {
   resetCardLiveCache();
 });
 
-const cardsOf = (routes: TransitRoute[]) => routes.map(routeCard);
+const cardsOf = (routes: TransitRoute[]) => routes.map((r) => routeCard(r));
 
 test("첫 탑승 구간에 live: 그 구간 노선만, 노선마다 가까운 2개. 같은 정류장은 한 번만 조회", async () => {
   const routes = [
