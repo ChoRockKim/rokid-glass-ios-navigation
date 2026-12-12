@@ -76,6 +76,20 @@ API_TOKEN=... npx tsx scripts/simulate-walk.ts 37.5962 127.0633 왕십리역 20 
   {"type":"idle","text":"경로 없음"}
   ```
 - 안경 → 서버: `{"type":"next"}`, `{"type":"prev"}`, `{"type":"sync"}`
+- 고르기 화면(`/glass?choose=1`): 서버 → `{"type":"choose","id":3,"title":"경로 선택 · 왕십리역","items":["① 18분 …"],"timeoutSec":60,"routes":[RouteCard…]}`,
+  안경 → `{"type":"chosen","id":3,"index":0}` (취소 -1). `routes` 는 대중교통 후보일 때만 (`src/transit.ts` `RouteCard`):
+  ```json
+  {"minutes":18,"transfers":0,"fare":1500,"walkMinutes":6,
+   "legs":[{"kind":"walk","minutes":3,"label":"","board":""},
+           {"kind":"bus","minutes":12,"label":"146번 외 1","board":"외대앞",
+            "live":[{"line":"341","etaSec":0,"text":"곧 도착"},{"line":"146","etaSec":192,"text":"4분"},{"line":"146","etaSec":540,"text":"9분"}],
+            "liveAt":1765500000000},
+           {"kind":"walk","minutes":3,"label":"","board":""}]}
+  ```
+  - `live`, `liveAt` 은 **선택 필드**. 첫 탑승 구간(첫 bus/subway leg)에만, 실시간 조회에 성공하고 도착 예정이 있을 때만 붙는다. 예전 클라이언트는 무시하면 된다.
+  - `live`: 그 구간에서 탈 수 있는 노선(지하철은 진행 방향까지)만, 노선마다 가까운 2개, 빨리 오는 노선부터. `etaSec` 는 **choose 를 보내는 시각 기준** 남은 초(모르면 `null`, 예: 지하철 "2역 전"), `text` 도 같은 기준의 짧은 표시. 기억해 둔 값을 다시 쓸 때는 지난 시간만큼 빼서 보낸다(0 아래로는 안 감). 클라이언트는 받은 시각부터 `etaSec` 로 카운트다운하면 된다.
+  - `liveAt`: 원래 조회 시각(ms, 서버 시계, **참고용**). 정류장별로 버스 1분·지하철 20초(`REALTIME_POLL_MS`) 동안 기억한 값을 다시 쓸 수 있어 보낸 시각보다 이를 수 있다. `etaSec` 는 이미 보내는 시각 기준으로 맞춰 있으므로 계산에 쓰지 않는다 (폰과 서버 시계가 어긋날 수 있음).
+  - choose 를 보내기 직전에 경로들의 첫 탑승지를 한꺼번에 조회한다(같은 정류장·역은 한 번). 최대 3초 기다리고, 늦거나 실패하거나(버스 한도 초과 포함) 키가 없으면 그 카드만 `live` 없이 보낸다. 길안내 실시간과 같은 조회 코드·버스 하루 한도를 쓴다 (`src/cardlive.ts`).
 - 헬스 체크: `GET /healthz`
 - **브라우저 안경 화면: `GET /viewer`** — 페이지 전체가 480×282 dp. 화면은 칠하지 않고 얇은 테두리만, 페이지 바탕은 검정. 화면 탭·Enter·↓ 다음, ↑ 이전. `/viewer?token=…` 로 한 번 열면 토큰을 그 브라우저에 저장하고 주소창에서 지운다. `?geo=1` 이면 브라우저 위치 전송.
   - **미니맵(배경 SVG):** 나는 아래 가운데, 진행 방향이 위, 1m=0.75px. 내 경로(녹색, 버스·지하철은 점선), 다음 회전 ◆, 주변 도로(흐린 선, OpenStreetMap Overpass, 반경 250m, 120m 이동 시 재조회). 도로 조회가 실패해도 경로는 그린다.

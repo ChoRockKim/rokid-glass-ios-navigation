@@ -100,8 +100,10 @@ const stt = CLOVA_SPEECH_INVOKE_URL && CLOVA_SPEECH_SECRET
     : localWhisper({ log });
 log(`안경 음성 검색: ${stt ? (CLOVA_SPEECH_SECRET ? "CLOVA Speech" : "서버 Whisper (키 없음, 첫 요청 때 모델 로드)") : "꺼짐"}`);
 
+/** 실시간 도착 (길안내 폴러와 경로 카드가 같이 써서 정류장 arsId 기억·버스 한도를 공유) */
+const providers = providersFromEnv(log);
 const api = API_TOKEN
-  ? createApi({ nav, apiToken: API_TOKEN, kakaoKey: KAKAO_REST_KEY, log, notify: (t) => slack?.notify(t), pairing: new Pairing(GLASS_TOKEN), chooser, favorites, recents, stt })
+  ? createApi({ nav, apiToken: API_TOKEN, kakaoKey: KAKAO_REST_KEY, log, notify: (t) => slack?.notify(t), pairing: new Pairing(GLASS_TOKEN), chooser, favorites, recents, stt, providers })
   : undefined;
 if (!api) log("API_TOKEN 이 없어 폰용 HTTP API(/location, /route, /nav, /status)를 끕니다");
 
@@ -121,7 +123,7 @@ const staleTimer = setInterval(() => {
     nav.stop();
   }
 }, 5 * 60_000);
-const stopPoller = startRealtimePoller(nav, providersFromEnv(log), log, () => chooser.available);
+const stopPoller = startRealtimePoller(nav, providers, log, () => chooser.available);
 
 if (SLACK_BOT_TOKEN && SLACK_APP_TOKEN) {
   slack = await startSlack({ botToken: SLACK_BOT_TOKEN, appToken: SLACK_APP_TOKEN, nav, kakaoKey: KAKAO_REST_KEY, log, notifyUser: process.env.SLACK_NOTIFY_USER });

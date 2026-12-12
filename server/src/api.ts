@@ -24,7 +24,8 @@ import { buildTransitGuide, pendingTransit, planTransit, routeCard, speakOption,
 import { distanceM } from "./guide.js";
 import { safeEqual, tokenFrom } from "./auth.js";
 import type { Pairing } from "./pairing.js";
-import { busUsage } from "./realtime.js";
+import { busUsage, type ArrivalProvider } from "./realtime.js";
+import { withCardLive } from "./cardlive.js";
 import { SttError, cleanSpoken, matchSaved, type Transcriber } from "./voice.js";
 
 const MAX_BODY = 5 * 1024 * 1024; // Overland 배치(최대 1000점) 여유
@@ -53,6 +54,8 @@ export interface ApiDeps {
   recents?: Recent;
   /** 음성 → 글자 (없으면 안경 음성 검색 끔) */
   stt?: Transcriber;
+  /** 실시간 도착 (길안내 폴러와 같은 것). 있으면 경로 카드 첫 탑승지에 도착 정보를 붙인다 */
+  providers?: ArrivalProvider[];
 }
 
 class HttpError extends Error {
@@ -119,7 +122,7 @@ export function parsePositions(body: unknown): Position[] | null {
 }
 
 export function createApi(deps: ApiDeps) {
-  const { nav, apiToken, kakaoKey, log, notify, pairing, chooser, favorites, recents, stt } = deps;
+  const { nav, apiToken, kakaoKey, log, notify, pairing, chooser, favorites, recents, stt, providers = [] } = deps;
 
   const pt = (p: Place) => ({ lon: p.x, lat: p.y, name: p.name });
   let lastLocLog = { key: "", at: 0 };
@@ -137,7 +140,10 @@ export function createApi(deps: ApiDeps) {
 
   /** 안경에서 고르기. 고른 번호 (시간이 지나면 0 = 첫 번째), 취소면 null */
   async function pickOnGlasses(title: string, items: string[], plan?: TransitPlan): Promise<number | null> {
-    const i = await chooser!.ask(title, items, plan?.options.map(routeCard));
+    // 경로 카드면 첫 탑승지 실시간을 붙인다 (최대 3초, 실패·시간 초과면 그 카드만 빼고). 고를 화면이 없으면 부르지 않음
+    const cards = plan?.options.map(routeCard);
+    const routes = plan && cards && chooser!.available ? await withCardLive(plan.options, cards, providers, { log }) : cards;
+    const i = await chooser!.ask(title, items, routes);
     log(`choose: ${title} → ${i === null ? "default" : i === -1 ? "cancel" : `#${i + 1}`}`);
     return i === -1 ? null : (i ?? 0);
   }

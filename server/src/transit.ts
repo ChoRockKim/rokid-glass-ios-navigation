@@ -39,13 +39,31 @@ export function summarizeOption(r: TransitRoute, i: number): string {
   return `${head}  ${rides(r).map(rideLabel).join(" / ")}`;
 }
 
+/** 카드 첫 탑승 구간의 실시간 도착 하나. etaSec 는 liveAt 기준 남은 초 (모르면 null, text 만) */
+export interface CardLive {
+  /** 노선 (버스 "146", 지하철 "2호선") */
+  line: string;
+  etaSec: number | null;
+  /** 짧은 표시 ("3분", "곧 도착", "2역 전") — liveAt 기준 */
+  text: string;
+}
+
 /** 안경 선택 화면용 카드 (네이버 지도처럼 총 시간 + 구간 막대) */
 export interface RouteCard {
   minutes: number;
   transfers: number;
   fare: number | null;
   walkMinutes: number;
-  legs: { kind: "walk" | "bus" | "subway"; minutes: number; label: string; board: string }[];
+  legs: {
+    kind: "walk" | "bus" | "subway";
+    minutes: number;
+    label: string;
+    board: string;
+    /** 첫 탑승 구간에만, 조회에 성공했을 때만: 이 구간 노선들의 도착 (노선마다 가까운 2개, 빨리 오는 노선부터) */
+    live?: CardLive[];
+    /** live 를 서버가 받아 온 시각 (ms, epoch) */
+    liveAt?: number;
+  }[];
 }
 
 export function routeCard(r: TransitRoute): RouteCard {
