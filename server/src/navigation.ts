@@ -83,6 +83,18 @@ export type GlassMessage =
       };
       /** 탈 정류장·역 근처(AT_STOP_M)에서 아직 안 탔으면 그곳의 실시간 도착. 안경 간소 화면이 오른쪽에 보여 준다 */
       stop?: StopBoard;
+      /**
+       * 실제 위치가 경로 위에 붙었는지 (이탈 중이거나 위치를 아직 못 받았으면 false).
+       * 미리보기 중이어도 실제 위치 기준
+       */
+      snapped?: boolean;
+      /** snapped 일 때만: 붙은 지점에서 경로 진행 방위 (정수 도, 0~359, 북=0, 시계 방향). 안경이 "지금 보는 방향"을 길 방향으로 보정 */
+      routeHeading?: number;
+      /**
+       * 지금 보여 주는 단계(미리보기면 그 단계)가 끝나는 지점 = 다음 동작 지점. 도보는 다음 회전 지점,
+       * 버스·지하철은 타기 전엔 탈 정류장, 탄 뒤엔 내릴 곳. 모르면 없음
+       */
+      nextPoint?: { lon: number; lat: number };
     }
   | { type: "arrived"; destination: string; text: string }
   | { type: "idle"; text: string };
@@ -365,6 +377,27 @@ function stopBoardFor(a: ActiveRoute, now: number): StopBoard | null {
   return null;
 }
 
+const q6 = (x: number) => Math.round(x * 1e6) / 1e6;
+
+/** 실제 위치가 경로 위에 붙었으면 그 지점의 경로 방위 (정수 도, 0~359) */
+function routeHeadingOf(a: ActiveRoute): { snapped: boolean; routeHeading?: number } {
+  if (a.offRoute || a.progress === null) return { snapped: false };
+  const p = a.tracker.pointAt(a.progress);
+  if (!p) return { snapped: false };
+  return { snapped: true, routeHeading: Math.round(p.heading) % 360 };
+}
+
+/** 보여 주는 단계(a.index)가 끝나는 지점. 버스·지하철은 타기 전이면 탈 정류장 */
+function nextPointOf(a: ActiveRoute, step: GuideStep): { nextPoint?: { lon: number; lat: number } } {
+  let p: LonLat | null | undefined = step.points[step.points.length - 1];
+  if (step.ride) {
+    const start = a.tracker.stepStart[a.index] ?? 0;
+    const boarded = a.progress !== null && a.progress - start > BOARDED_M;
+    if (!boarded) p = step.ride.boardPoint ?? step.points[0];
+  }
+  return p ? { nextPoint: { lon: q6(p[0]), lat: q6(p[1]) } } : {};
+}
+
 export function messageFor(active: ActiveRoute | null, now = Date.now()): GlassMessage {
   if (!active) return { type: "idle", text: "경로 없음" };
   const { guide, index, to } = active;
@@ -392,6 +425,8 @@ export function messageFor(active: ActiveRoute | null, now = Date.now()): GlassM
       const b = stopBoardFor(active, now);
       return b ? { stop: b } : {};
     })(),
+    ...routeHeadingOf(active),
+    ...nextPointOf(active, step),
   };
 }
 
@@ -564,7 +599,15 @@ export class Navigator {
     const msg = messageFor(this.active, this.now());
     const key = JSON.stringify(
       msg.type === "step"
-        ? { ...msg, remaining: msg.remaining === null ? null : Math.round(msg.remaining / 10), etaSec: Math.round(msg.etaSec / 60), line2: undefined, text: undefined }
+        ? {
+            ...msg,
+            remaining: msg.remaining === null ? null : Math.round(msg.remaining / 10),
+            etaSec: Math.round(msg.etaSec / 60),
+            line2: undefined,
+            text: undefined,
+            // 길 방향은 15° 단위로만 다시 보낸다 (경로선 꺾임마다 보내지 않게). 359° 와 1° 는 같은 칸
+            routeHeading: msg.routeHeading === undefined ? undefined : Math.round(msg.routeHeading / 15) % 24,
+          }
         : msg,
     );
     if (!force && key === this.lastEmitted) return;

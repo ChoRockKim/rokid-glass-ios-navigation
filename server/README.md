@@ -75,6 +75,14 @@ API_TOKEN=... npx tsx scripts/simulate-walk.ts 37.5962 127.0633 왕십리역 20 
   {"type":"arrived","destination":"선릉역","text":"도착: 선릉역"}
   {"type":"idle","text":"경로 없음"}
   ```
+  - step 의 선택 필드 (모든 클라이언트에 보냄, `map=1` 아니어도. 예전 클라이언트는 무시하면 된다):
+    ```json
+    {"type":"step", …, "snapped":true,"routeHeading":358,"nextPoint":{"lon":127.0628,"lat":37.5969}}
+    ```
+    - `snapped`: 실제 위치가 경로선 위에 붙었는지. 이탈 중이거나 위치를 아직 못 받았으면 `false`.
+    - `routeHeading`: `snapped` 일 때만. 붙은 지점에서 경로 진행 방위(정수 도, 0~359, 북=0, 시계 방향). 미리보기 중이어도 **실제 위치** 기준. 안경이 "지금 보는 방향"을 길 방향으로 보정할 때 쓴다.
+    - `nextPoint`: 지금 보여 주는 단계(미리보기면 **그 단계**)가 끝나는 지점 = 다음 동작 지점. 도보는 다음 회전 지점, 버스·지하철은 타기 전이면 탈 정류장, 탄 뒤면 내릴 곳. 모르면 없음.
+    - step 은 위치가 올 때마다가 아니라 내용이 바뀔 때만 다시 나간다(남은 거리 10m 단위, 단계·이탈·실시간 등). `routeHeading` 은 15° 칸이 바뀔 때 다시 보낸다(359°와 1°는 같은 칸). 그 사이 값은 직전 step 의 값이 남는다.
 - 안경 → 서버: `{"type":"next"}`, `{"type":"prev"}`, `{"type":"sync"}`
 - 고르기 화면(`/glass?choose=1`): 서버 → `{"type":"choose","id":3,"title":"경로 선택 · 왕십리역","items":["① 18분 …"],"timeoutSec":60,"routes":[RouteCard…]}`,
   안경 → `{"type":"chosen","id":3,"index":0}` (취소 -1). `routes` 는 대중교통 후보일 때만 (`src/transit.ts` `RouteCard`):
